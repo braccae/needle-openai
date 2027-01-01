@@ -1,0 +1,34 @@
+# Podman Quadlet unit for needle-openai on the-freezer.
+# Joins n8n.pod so n8n and other pod members can reach it at http://127.0.0.1:8000.
+# Place at ~/.config/containers/systemd/needle-openai.container (rootless)
+# or /etc/containers/systemd/needle-openai.container (rootful), then:
+#   systemctl --user daemon-reload && systemctl --user start needle-openai.service
+
+[Unit]
+Description=needle-openai (OpenAI-compatible API wrapper for Cactus Needle 3)
+After=network-online.target n8n-pod.service
+Wants=network-online.target
+
+[Container]
+ContainerName=needle-openai
+Image=ghcr.io/braccae/needle-openai:base
+Pod=n8n.pod
+AutoUpdate=registry
+
+Environment=MODEL_VARIANT=base
+Environment=MODEL_NAME=needle3
+Environment=CACTUS_TELEMETRY=0
+Environment=LOG_LEVEL=INFO
+# For future fine-tuned variants baked into /home/needle/models/<variant>.cact:
+# Environment=MODEL_WEIGHTS_PATH=/home/needle/models/home-assistant.cact
+
+# Optional: limit memory footprint (Needle 3 base uses ~325 MB peak RAM)
+PodmanArgs=--memory=768m
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=60
+
+[Install]
+WantedBy=default.target

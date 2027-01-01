@@ -1,0 +1,75 @@
+name: Build and push container image
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: base
+            model_repo: Cactus-Compute/needle3
+            model_file: needle3.cact
+            is_default: true
+          # Future fine-tuned variants:
+          # - variant: home-assistant
+          #   model_repo: braccae/needle3-home-assistant
+          #   model_file: home-assistant.cact
+          #   is_default: false
+          # - variant: model-router
+          #   model_repo: braccae/needle3-model-router
+          #   model_file: model-router.cact
+          #   is_default: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: tags
+        run: |
+          IMAGE="ghcr.io/braccae/needle-openai"
+          VARIANT="${{ matrix.variant }}"
+          TAGS="${IMAGE}:${VARIANT}"
+          if [[ "${{ github.ref }}" == "refs/heads/main" && "${{ matrix.is_default }}" == "true" ]]; then
+            TAGS="${TAGS},${IMAGE}:latest"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Containerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.tags.outputs.tags }}
+          build-args: |
+            MODEL_VARIANT=${{ matrix.variant }}
+            MODEL_REPO=${{ matrix.model_repo }}
+            MODEL_FILE=${{ matrix.model_file }}
+          cache-from: type=gha,scope=${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}
