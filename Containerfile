@@ -10,6 +10,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CACTUS_TELEMETRY=0 \
     MODEL_VARIANT=${MODEL_VARIANT} \
     MODEL_REPO=${MODEL_REPO} \
+    MODEL_FILE=${MODEL_FILE} \
     PORT=8000
 
 RUN groupadd --system --gid 10001 needle \
@@ -30,22 +31,7 @@ ENV HOME=/home/needle
 # Pre-fetch the Cactus runtime and model weights at build time so the container
 # starts immediately and does not depend on Hugging Face availability at runtime.
 # Future fine-tuned variants can pass MODEL_REPO + MODEL_FILE build args.
-RUN python -c "\
-import os; \
-from cactus.agent import fetch; \
-variant = os.environ.get('MODEL_VARIANT', 'base'); \
-repo = os.environ.get('MODEL_REPO', 'Cactus-Compute/needle3'); \
-file_name = '${MODEL_FILE}'; \
-os.makedirs('/home/needle/models', exist_ok=True); \
-fetch.fetch_library(dest_dir=fetch.cache_dir(3), generation=3); \
-if variant == 'base' and repo == 'Cactus-Compute/needle3': \
-    fetch.fetch_weights(generation=3); \
-else: \
-    from huggingface_hub import hf_hub_download; \
-    import shutil; \
-    cached = hf_hub_download(repo_id=repo, filename=file_name, repo_type='model'); \
-    shutil.copyfile(cached, f'/home/needle/models/{variant}.cact'); \
-"
+RUN python -m app.prefetch
 
 EXPOSE 8000
 
