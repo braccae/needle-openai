@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app, strip_agent_fluff
+from app.main import _compact_system_prompt, _compile_tools, app, strip_agent_fluff
 
 client = TestClient(app)
 
@@ -336,3 +336,111 @@ def test_stream_true_fallback_text() -> None:
     combined = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
     assert "No tools were provided" in combined
     assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+
+
+def test_tool_deny_and_allow_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
+    noisy_tools = [
+        *INGRESS_TOOLS,
+        {
+            "type": "function",
+            "function": {
+                "name": "write_todos",
+                "description": "Manage agent todo list.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Write a workspace file.",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+    ]
+
+    monkeypatch.setenv("NEEDLE_DENY_TOOLS", "write_todos, write_file")
+    monkeypatch.delenv("NEEDLE_ALLOW_TOOLS", raising=False)
+    compiled, disabled, dropped = _compile_tools(noisy_tools)
+    assert not disabled
+    assert [t["name"] for t in compiled] == [
+        "list_ingress_hosts",
+        "add_ingress_host",
+        "remove_ingress_host",
+    ]
+    assert dropped == ["write_todos", "write_file"]
+
+    monkeypatch.delenv("NEEDLE_DENY_TOOLS", raising=False)
+    monkeypatch.setenv("NEEDLE_ALLOW_TOOLS", "add_ingress_host,remove_ingress_host")
+    compiled2, disabled2, dropped2 = _compile_tools(noisy_tools)
+    assert not disabled2
+    assert [t["name"] for t in compiled2] == ["add_ingress_host", "remove_ingress_host"]
+    assert "write_todos" in dropped2
+    assert "list_ingress_hosts" in dropped2
+
+
+def test_all_tools_filtered_returns_clear_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEEDLE_DENY_TOOLS", "write_todos")
+    with patch("app.main.engine.complete") as mock_complete:
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "needle3",
+                "messages": [{"role": "user", "content": "Add ingress"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "write_todos",
+                            "description": "Manage todos",
+                            "parameters": {"type": "object", "properties": {}},
+                        },
+                    }
+                ],
+            },
+        )
+    mock_complete.assert_not_called()
+    assert resp.status_code == 200
+    content = resp.json()["choices"][0]["message"]["content"]
+    assert "filtered out" in content
+    assert "write_todos" in content
+
+
+def test_compact_system_prompt_truncates_instead_of_dropping(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NEEDLE_MAX_SYSTEM_CHARS", "60")
+    long_system = (
+        "Manage homelab ingress entries for firewalld, UniFi allowlists, "
+        "and Technitium SRV records pointing to Caddy."
+    )
+    compacted = _compact_system_prompt([{"role": "system", "content": long_system}])
+    assert compacted.startswith("Manage homelab ingress")
+    assert compacted.endswith("...")
+    assert len(compacted) <= 60
+
+
+def test_suppressed_calls_diagnostics_in_fallback() -> None:
+    fake_result = {
+        "function_calls": [],
+        "suppressed_calls": [{"name": "add_ingress_host", "arguments": {}}],
+        "confidence": 0.04,
+        "reasoning": "'add ingress' missing hostname and upstream.",
+        "validation": {"ungrounded": ["add_ingress_host.hostname"]},
+    }
+    with patch("app.main.engine.complete", return_value=fake_result):
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "needle3",
+                "messages": [{"role": "user", "content": "add ingress"}],
+                "tools": INGRESS_TOOLS,
+            },
+        )
+    assert resp.status_code == 200
+    choice = resp.json()["choices"][0]
+    assert choice["finish_reason"] == "stop"
+    content = choice["message"]["content"]
+    assert "No matching tool call found" in content
+    assert "suppressed=add_ingress_host" in content
+    assert "confidence=0.04" in content
+    assert "ungrounded=add_ingress_host.hostname" in content
+    assert "missing hostname and upstream" in content

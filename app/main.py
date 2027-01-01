@@ -36,7 +36,26 @@ DEFAULT_SYSTEM_PROMPT = os.environ.get(
     "Select the single best tool and extract exact grounded arguments from the user request.",
 ).strip()
 DEFAULT_MAX_NEW_TOKENS = int(os.environ.get("NEEDLE_MAX_NEW_TOKENS", "512"))
-MAX_SYSTEM_CHARS = int(os.environ.get("NEEDLE_MAX_SYSTEM_CHARS", "400"))
+MAX_SYSTEM_CHARS = int(os.environ.get("NEEDLE_MAX_SYSTEM_CHARS", "1200"))
+
+
+def _parse_tool_name_set(raw: str) -> set[str]:
+    return {item.strip().lower() for item in raw.split(",") if item.strip()}
+
+
+def _get_tool_deny_set() -> set[str]:
+    return _parse_tool_name_set(os.environ.get("NEEDLE_DENY_TOOLS", ""))
+
+
+def _get_tool_allow_set() -> set[str]:
+    return _parse_tool_name_set(os.environ.get("NEEDLE_ALLOW_TOOLS", ""))
+
+
+def _get_max_system_chars() -> int:
+    raw = os.environ.get("NEEDLE_MAX_SYSTEM_CHARS", "").strip()
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return MAX_SYSTEM_CHARS
 
 _XML_DROP_BLOCKS = (
     "system-reminder",
@@ -145,7 +164,19 @@ def strip_agent_fluff(text: str) -> str:
     return result.strip()
 
 
-def _compact_system_prompt(messages: list[dict[str, Any]]) -> str:
+def _truncate_text(text: str, max_chars: int) -> str:
+    """Truncate text cleanly at a whitespace boundary."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[:max_chars]
+    cutoff = text[: max_chars - 3].rstrip()
+    if " " in cutoff:
+        cutoff = cutoff.rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cutoff or text[: max_chars - 3].rstrip()) + "..."
+
+
+def _compact_system_prompt(messages: list[dict[str, Any]], max_chars: int | None = None) -> str:
     """Build a short, clean system prompt suitable for Needle 3."""
     system_parts: list[str] = []
     for msg in messages:
@@ -156,8 +187,9 @@ def _compact_system_prompt(messages: list[dict[str, Any]]) -> str:
     if not system_parts:
         return DEFAULT_SYSTEM_PROMPT
     joined = " ".join(system_parts)
-    if len(joined) > MAX_SYSTEM_CHARS:
-        return DEFAULT_SYSTEM_PROMPT
+    limit = max_chars if max_chars is not None else _get_max_system_chars()
+    if len(joined) > limit:
+        return _truncate_text(joined, limit)
     return joined
 
 
@@ -165,13 +197,15 @@ def _compile_tools(
     tools: Any,
     functions: Any = None,
     tool_choice: Any = None,
-) -> tuple[list[dict[str, Any]], bool]:
+    deny_tools: set[str] | None = None,
+    allow_tools: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], bool, list[str]]:
     """Compile OpenAI tool definitions into Needle 3 schema dicts.
 
-    Returns (compiled_tools, disabled_by_choice).
+    Returns (compiled_tools, disabled_by_choice, dropped_tool_names).
     """
     if tool_choice == "none":
-        return [], True
+        return [], True, []
 
     forced_name: str | None = None
     if isinstance(tool_choice, dict):
@@ -181,6 +215,9 @@ def _compile_tools(
         elif isinstance(tool_choice.get("name"), str):
             forced_name = tool_choice["name"]
 
+    deny_set = deny_tools if deny_tools is not None else _get_tool_deny_set()
+    allow_set = allow_tools if allow_tools is not None else _get_tool_allow_set()
+
     raw_items: list[Any] = []
     if isinstance(tools, list):
         raw_items.extend(tools)
@@ -188,6 +225,7 @@ def _compile_tools(
         raw_items.extend(functions)
 
     compiled: list[dict[str, Any]] = []
+    dropped: list[str] = []
     for item in raw_items:
         if not isinstance(item, dict):
             continue
@@ -205,6 +243,11 @@ def _compile_tools(
         if forced_name and name != forced_name:
             continue
 
+        name_lower = name.lower()
+        if name_lower in deny_set or (allow_set and name_lower not in allow_set):
+            dropped.append(name)
+            continue
+
         params = fn.get("parameters")
         if not isinstance(params, dict):
             params = {"type": "object", "properties": {}}
@@ -217,7 +260,7 @@ def _compile_tools(
             }
         )
 
-    return compiled, False
+    return compiled, False, dropped
 
 
 def _estimate_tokens(text: str) -> int:
@@ -560,10 +603,22 @@ async def chat_completions(request: Request) -> Any:
     prompt_tokens = _estimate_tokens(user_text)
 
     # Compile OpenAI tools into Needle 3 schema format.
-    compiled_tools, disabled = _compile_tools(
+    compiled_tools, disabled, dropped_tools = _compile_tools(
         payload.get("tools"),
         functions=payload.get("functions"),
         tool_choice=payload.get("tool_choice"),
+    )
+
+    compiled_names = [t["name"] for t in compiled_tools]
+    logger.info(
+        "chat_completions request: model=%s stream=%s tools_kept=%d (%s) tools_dropped=%d (%s) user_chars=%d",
+        model,
+        stream,
+        len(compiled_names),
+        ", ".join(compiled_names) if compiled_names else "none",
+        len(dropped_tools),
+        ", ".join(dropped_tools) if dropped_tools else "none",
+        len(user_text),
     )
 
     if disabled:
@@ -580,10 +635,16 @@ async def chat_completions(request: Request) -> Any:
         )
 
     if not compiled_tools:
-        fallback = (
-            "No tools were provided. Needle 3 is a specialized tool-calling and "
-            "structured-extraction model and does not handle freeform chat."
-        )
+        if dropped_tools:
+            fallback = (
+                f"All incoming tools ({', '.join(dropped_tools)}) were filtered out by "
+                "NEEDLE_DENY_TOOLS/NEEDLE_ALLOW_TOOLS. Expose at least one allowed tool to invoke Needle 3."
+            )
+        else:
+            fallback = (
+                "No tools were provided. Needle 3 is a specialized tool-calling and "
+                "structured-extraction model and does not handle freeform chat."
+            )
         return _respond(
             _format_completion(
                 model=model,
@@ -596,6 +657,12 @@ async def chat_completions(request: Request) -> Any:
         )
 
     system_prompt = _compact_system_prompt(messages)
+    logger.debug(
+        "chat_completions cleaned prompt: system_chars=%d system=%r user=%r",
+        len(system_prompt),
+        system_prompt,
+        user_text,
+    )
     max_tokens_raw = payload.get("max_tokens") or payload.get("max_completion_tokens") or DEFAULT_MAX_NEW_TOKENS
     try:
         max_new_tokens = max(16, min(int(max_tokens_raw), 1024))
@@ -624,15 +691,49 @@ async def chat_completions(request: Request) -> Any:
         )
 
     raw_calls = result.get("function_calls") if isinstance(result, dict) else None
+    suppressed = result.get("suppressed_calls") if isinstance(result, dict) else None
+    confidence = result.get("confidence") if isinstance(result, dict) else None
+    validation = result.get("validation") if isinstance(result, dict) else None
+    logger.info(
+        "Needle 3 result: calls=%d suppressed=%d confidence=%s",
+        len(raw_calls) if isinstance(raw_calls, list) else 0,
+        len(suppressed) if isinstance(suppressed, list) else 0,
+        f"{confidence:.3f}" if isinstance(confidence, (int, float)) else confidence,
+    )
+    logger.debug("Needle 3 raw result: %s", result)
+
     if not raw_calls:
         reason = ""
         if isinstance(result, dict) and isinstance(result.get("reasoning"), str):
             reason = result["reasoning"].strip()
-        fallback = (
-            f"No matching tool call found for this request. {reason}".strip()
-            if reason
-            else "No matching tool call found for this request. Please clarify which action you want to perform."
-        )
+
+        diag_parts: list[str] = []
+        if isinstance(suppressed, list) and suppressed:
+            suppressed_names = [
+                str(c.get("name"))
+                for c in suppressed
+                if isinstance(c, dict) and c.get("name")
+            ]
+            if suppressed_names:
+                diag_parts.append(f"suppressed={', '.join(suppressed_names)}")
+            else:
+                diag_parts.append(f"suppressed_count={len(suppressed)}")
+        if isinstance(confidence, (int, float)):
+            diag_parts.append(f"confidence={confidence:.2f}")
+        if isinstance(validation, dict) and validation.get("ungrounded"):
+            ungrounded = validation["ungrounded"]
+            if isinstance(ungrounded, list):
+                diag_parts.append(f"ungrounded={', '.join(str(u) for u in ungrounded)}")
+            else:
+                diag_parts.append(f"ungrounded={ungrounded}")
+
+        diag_suffix = f" [{'; '.join(diag_parts)}]" if diag_parts else ""
+        if reason:
+            fallback = f"No matching tool call found for this request.{diag_suffix} {reason}".strip()
+        elif diag_suffix:
+            fallback = f"No matching tool call found for this request.{diag_suffix}"
+        else:
+            fallback = "No matching tool call found for this request. Please clarify which action you want to perform."
         return _respond(
             _format_completion(
                 model=model,
