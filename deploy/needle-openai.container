@@ -1,18 +1,17 @@
-# Podman Quadlet unit for needle-openai on the-freezer.
-# Joins n8n.pod so n8n and other pod members can reach it at http://127.0.0.1:8000.
+# Generic Podman Quadlet unit for needle-openai.
 # Place at ~/.config/containers/systemd/needle-openai.container (rootless)
 # or /etc/containers/systemd/needle-openai.container (rootful), then:
 #   systemctl --user daemon-reload && systemctl --user start needle-openai.service
 
 [Unit]
 Description=needle-openai (OpenAI-compatible API wrapper for Cactus Needle 3)
-After=network-online.target n8n-pod.service
+After=network-online.target
 Wants=network-online.target
 
 [Container]
 ContainerName=needle-openai
-Image=ghcr.io/braccae/needle-openai:base
-Pod=n8n.pod
+Image=ghcr.io/braccae/needle-openai:latest
+PublishPort=8000:8000
 AutoUpdate=registry
 
 Environment=MODEL_VARIANT=base
